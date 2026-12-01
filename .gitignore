@@ -15,3 +15,13 @@ buffer/*/*.mp4
 clips/*.mp4
 emulator-data/
 emulator-data.tmp/
+
+# private keys — never commit (auto.key was committed by mistake; rotated)
+auto.key
+*.key
+
+# Cloudflare Worker (worker/)
+.dev.vars
+worker/node_modules/
+worker/.wrangler/
+.wrangler/

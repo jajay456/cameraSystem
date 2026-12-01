@@ -69,6 +69,10 @@ MEDIAMTX_RUNTIME_PATH = ROOT / ".mediamtx.runtime.yml"
 
 load_dotenv(ROOT / ".env")
 
+# every branch is in Thailand; storage keys and partner timestamps use +07:00
+# regardless of the mini-PC's own clock zone setting
+CLIP_TZ = timezone(timedelta(hours=7))
+
 # round-trip YAML: edits made through the API keep the comments/formatting
 # already in config.yaml and mediamtx.yml instead of clobbering them.
 _yaml = YAML()
@@ -359,10 +363,12 @@ def stop_buffer_recorder(cam_id: str) -> None:
         ev.set()
 
 
-def cut_clip(cam_id: str, claim: str) -> Path | None:
-    """Concatenate the most recent finished segments into clips/<claim>.mp4.
-    Returns None if there isn't enough buffered footage yet (camera just
-    started) or the segment directory doesn't exist."""
+def cut_clip(cam_id: str, claim: str) -> tuple[Path, datetime] | None:
+    """Concatenate the most recent finished segments into a uniquely named
+    file in clips/. Returns (path, recording end time) — the end time is when
+    the last included segment finished writing — or None if there isn't
+    enough buffered footage yet (camera just started) or the segment
+    directory doesn't exist."""
     seg_dir = Path(CFG["system"]["buffer_dir"]) / cam_id
     seg_seconds = CFG["system"]["segment_seconds"]
 
@@ -394,11 +400,15 @@ def cut_clip(cam_id: str, claim: str) -> Path | None:
     if len(segs) < needed:
         return None  # camera hasn't buffered a full clip_seconds yet
     segs = segs[-needed:]
+    ended = datetime.fromtimestamp(segs[-1].stat().st_mtime, CLIP_TZ)
 
     clips_dir = Path(CFG["system"]["clips_dir"])
     clips_dir.mkdir(parents=True, exist_ok=True)
-    out_path = clips_dir / f"{claim}.mp4"
-    list_path = clips_dir / f"{claim}.txt"
+    # the 4-digit claim repeats every ~2h47m and two courts pressed in the same
+    # second share one, so the local file name must not be just the claim
+    stem = f"{cam_id}_{time.time_ns()}_{claim}"
+    out_path = clips_dir / f"{stem}.mp4"
+    list_path = clips_dir / f"{stem}.txt"
     list_path.write_text("".join(f"file '{s.resolve()}'\n" for s in segs))
     try:
         subprocess.run(
@@ -409,12 +419,30 @@ def cut_clip(cam_id: str, claim: str) -> Path | None:
         )
     finally:
         list_path.unlink(missing_ok=True)
-    return out_path if out_path.exists() else None
+    return (out_path, ended) if out_path.exists() else None
+
+
+def _key_part(value: str) -> str:
+    """Make a club/court id safe to use as one path segment of a storage key."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-") or "unknown"
+
+
+def clip_storage_stem(club_id: str, court_id: str, ended: datetime, claim: str) -> str:
+    """Unique storage key (without extension) for one clip:
+    kross/<club>/<YYYY-MM-DD>/<court>/<YYYYMMDDTHHMMSS>_<claim>
+
+    The claim code players see is only 4 digits and repeats, so it is kept
+    as a suffix for humans but is never the key on its own. Per-court
+    cooldown (>= 1 s) makes club + court + second unique."""
+    local = ended.astimezone(CLIP_TZ)
+    court = _key_part(court_id.removeprefix("court_"))
+    return (f"kross/{_key_part(club_id)}/{local:%Y-%m-%d}/{court}/"
+            f"{local:%Y%m%dT%H%M%S}_{claim}")
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(2), reraise=True)
-def _upload_to_r2(clip_path: Path, claim: str, club_id: str) -> tuple:
-    key = f"kross/{club_id}/{claim}.mp4"
+def _upload_to_r2(clip_path: Path, stem: str) -> tuple:
+    key = f"{stem}.mp4"
     _r2.upload_file(str(clip_path), R2_BUCKET, key, ExtraArgs={"ContentType": "video/mp4"})
     return f"{R2_PUBLIC_URL}/{key}", key
 
@@ -436,17 +464,16 @@ def make_thumbnail(clip_path: Path) -> Path | None:
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(2), reraise=True)
-def _upload_thumb_to_r2(thumb_path: Path, claim: str, club_id: str) -> tuple:
-    key = f"kross/{club_id}/{claim}.jpg"
+def _upload_thumb_to_r2(thumb_path: Path, stem: str) -> tuple:
+    key = f"{stem}.jpg"
     _r2.upload_file(str(thumb_path), R2_BUCKET, key, ExtraArgs={"ContentType": "image/jpeg"})
     return f"{R2_PUBLIC_URL}/{key}", key
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(2), reraise=True)
-def _upload_to_cloudinary(clip_path: Path, claim: str, club_id: str) -> tuple:
+def _upload_to_cloudinary(clip_path: Path, stem: str) -> tuple:
     result = cloudinary.uploader.upload_large(
-        str(clip_path), resource_type="video",
-        folder=f"kross/{club_id}", public_id=claim,
+        str(clip_path), resource_type="video", public_id=stem,
     )
     return result["secure_url"], result["public_id"]
 
@@ -456,28 +483,30 @@ def process_clip(cam_id: str, court_id: str, claim: str) -> None:
     write the Firestore doc. Any failure here is logged, not raised — the
     button's HTTP response already went back with the claim code."""
     try:
-        clip_path = cut_clip(cam_id, claim)
-        if not clip_path:
+        cut = cut_clip(cam_id, claim)
+        if not cut:
             log.warning("claim %s: not enough buffered footage yet for camera %s", claim, cam_id)
             return
+        clip_path, recorded_end = cut
 
         club_id = CFG.get("branch", {}).get("id", "site")
+        stem = clip_storage_stem(club_id, court_id, recorded_end, claim)
         video_url = None
         public_id = None
         r2_key = None
         thumb_url = None
         r2_thumb_key = None
         if R2_CONFIGURED:
-            video_url, r2_key = _upload_to_r2(clip_path, claim, club_id)
+            video_url, r2_key = _upload_to_r2(clip_path, stem)
             thumb_path = make_thumbnail(clip_path)
             if thumb_path:
                 try:
-                    thumb_url, r2_thumb_key = _upload_thumb_to_r2(thumb_path, claim, club_id)
+                    thumb_url, r2_thumb_key = _upload_thumb_to_r2(thumb_path, stem)
                 except Exception:
                     log.exception("claim %s: thumbnail upload failed", claim)
                 thumb_path.unlink(missing_ok=True)
         elif CLOUDINARY_CONFIGURED:
-            video_url, public_id = _upload_to_cloudinary(clip_path, claim, club_id)
+            video_url, public_id = _upload_to_cloudinary(clip_path, stem)
         else:
             log.warning("claim %s: no upload target configured, skipping upload", claim)
         if video_url:
@@ -495,6 +524,9 @@ def process_clip(cam_id: str, court_id: str, claim: str) -> None:
                 "date": now.strftime("%Y-%m-%d"),
                 "time": now.strftime("%H:%M"),
                 "createdAt": firestore.SERVER_TIMESTAMP,
+                # when the footage actually ends (createdAt is later: after
+                # cut + upload). Not used by /v1 yet; the D1 migration uses it.
+                "recordedEndAt": recorded_end,
                 "videoUrl": video_url,
             }
             if public_id:
