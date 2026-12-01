@@ -35,7 +35,8 @@ R2_BUCKET = "kross-clips"
 R2_ACCOUNT_ID = "fc00b57b0777f211cfc47c09578218fe"
 SIGNED_URL_SECONDS = "172800"
 CORS_ALLOW_ORIGIN = "*"
-RETENTION_DAYS = "7"
+# Same as CLIP_RETENTION_DAYS on the Onnut PC .env (15).
+RETENTION_DAYS = "15"
 # Safety first: the cron only LOGS what it would delete until this is "false".
 CLEANUP_DRY_RUN = "true"
 

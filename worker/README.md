@@ -79,7 +79,7 @@ are never overwritten.
 ## Expired-clip cleanup (cron)
 
 Runs daily at 03:00 Bangkok. Deletes the R2 video + thumbnail, then the D1
-row, for clips older than `RETENTION_DAYS` (7). It never deletes an R2
+row, for clips older than `RETENTION_DAYS` (15, same as the branch's old `CLIP_RETENTION_DAYS`). It never deletes an R2
 object that a newer row still points at.
 
 It starts in **dry-run** (`CLEANUP_DRY_RUN = "true"` in `wrangler.toml`): it

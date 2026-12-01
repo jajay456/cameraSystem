@@ -26,7 +26,7 @@ function chunks<T>(arr: T[], size: number): T[][] {
  * Dry run (CLEANUP_DRY_RUN != "false") only logs what would be deleted.
  */
 export async function runCleanup(env: Env, now = Date.now()) {
-  const days = Number(env.RETENTION_DAYS || "7");
+  const days = Number(env.RETENTION_DAYS || "15");
   if (!Number.isFinite(days) || days < 1) {
     console.error(`cleanup: RETENTION_DAYS=${env.RETENTION_DAYS} is invalid; refusing to run`);
     return { dryRun: true, cutoff: null, rows: 0, objects: 0 };

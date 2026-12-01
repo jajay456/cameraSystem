@@ -117,7 +117,9 @@ npx wrangler d1 execute kross-clips --remote --command "SELECT club, COUNT(*) n 
 PowerShell (Run as Administrator):
 ```powershell
 cd C:\KrossReplay\cameraSystem
-git pull                    # หมายเหตุ: auto.key / auto.crt จะถูกลบจากโฟลเดอร์นี้ (ไม่ได้ใช้งาน)
+Copy-Item .env C:\KrossReplay\env-backup-YYYYMMDD.txt
+git fetch origin
+git checkout feat/central-worker
 notepad .env
 ```
 เพิ่ม 3 บรรทัดนี้ใน `.env`:
@@ -131,9 +133,17 @@ BRANCH_CLEANUP_ENABLED=0
 
 ```powershell
 .venv\Scripts\pip install -r requirements.txt   # httpx มีอยู่แล้ว ใส่ไว้กันพลาด
+nssm stop KrossCloudflareTunnel
+nssm stop KrossApiGateway
 nssm restart KrossReplay
+nssm start KrossApiGateway
+nssm start KrossCloudflareTunnel
 Invoke-RestMethod http://localhost:8000/api/status
 ```
+- เครื่องนี้ต้องหยุด tunnel และ gateway ก่อน แล้วค่อย restart `KrossReplay` จากนั้นเปิดสองตัวนั้นกลับตามลำดับ
+- tunnel อาจขึ้น `SERVICE_RUNNING` แต่ยังไม่ต่อกับ Cloudflare (API เก่าตอบ error 1033) ให้ตรวจจาก Mac ด้วย
+  `curl -s -o /dev/null -w '%{http_code}\n' https://api.krosshighlight.com/v1/clips` ต้องได้ `401`
+  ถ้าได้ `530` หรือเห็น 1033 ให้รัน `nssm restart KrossCloudflareTunnel` แล้วตรวจอีกครั้ง
 ✅ ต้องได้ `ingestEnabled : True` และ `ingestPending : 0`
 
 **ห้ามหยุด service** `KrossApiGateway` และ `KrossCloudflareTunnel` เพราะเป็นทางสำหรับ rollback
@@ -150,7 +160,7 @@ Invoke-RestMethod http://localhost:8000/api/status
 
 ```bash
 cd ~/Documents/GitHub/cameraSystem
-OLD=https://api.krosshighlight.com NEW=$NEW KEY=$KEY bash worker/scripts/compare.sh
+OLD=https://api.krosshighlight.com NEW=$NEW KEY=$LEGACY bash worker/scripts/compare.sh
 ```
 หรือระบุช่วงเวลาที่มีคลิปแน่ๆ:
 ```bash
@@ -207,8 +217,9 @@ OLD=... NEW=... KEY=... bash worker/scripts/compare.sh \
 3. ที่เครื่องอ่อนนุช ตรวจว่า service ของ tunnel ทำงานอยู่:
    ```powershell
    nssm status KrossApiGateway
-   nssm status KrossCloudflareTunnel        # ต้องเป็น SERVICE_RUNNING ถ้าไม่ใช่ให้ nssm start
+   nssm status KrossCloudflareTunnel
    ```
+   ต้องเป็น `SERVICE_RUNNING` แต่แค่นั้นไม่พอ ถ้าข้อ 2 ได้ `530` หรือ error 1033 แปลว่า tunnel ยังไม่ต่อ ให้รัน `nssm restart KrossCloudflareTunnel` แล้วตรวจข้อ 2 อีกครั้ง
 4. **ข้อมูลไม่หาย:** เครื่องสาขาเขียนทั้ง Firestore และ D1 อยู่แล้ว API เก่าจึงมีคลิปครบ ไม่ต้องแก้อะไรที่เครื่องสาขา
 5. **ถ้า rollback นานเกิน 1 วัน:**
    - ตั้ง `BRANCH_CLEANUP_ENABLED=1` ที่**เครื่องอ่อนนุชเครื่องเดียว** แล้ว `nssm restart KrossReplay` เพื่อให้ Firestore ถูกลบคลิปหมดอายุตามเดิม
