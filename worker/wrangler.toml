@@ -26,7 +26,7 @@ bucket_name = "kross-clips"
 binding = "DB"
 database_name = "kross-clips"
 # Fill in after `npx wrangler d1 create kross-clips` (the id is not a secret).
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "78e3f030-4020-465e-82cb-19324b2f1011"
 migrations_dir = "migrations"
 
 [vars]
