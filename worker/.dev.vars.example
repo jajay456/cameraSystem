@@ -1,0 +1,14 @@
+# Copy to .dev.vars for `wrangler dev` (gitignored). In production set each
+# of these with `npx wrangler secret put <NAME>` instead — never commit values.
+
+# R2 S3 API token (Object Read & Write on kross-clips). Used only to sign URLs.
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+
+# Read keys for app/partner consumers, JSON {"name": "key"}.
+# Each consumer gets its own key; remove one entry to revoke just that consumer.
+API_KEYS={"legacy":"replace-with-current-key","kross-app":"replace-with-new-long-random-key"}
+
+# Write tokens for branch PCs, JSON {"<club id>": "token"}.
+# A token can only write clips for its own club.
+INGEST_TOKENS={"onnut":"replace-with-long-random-token"}

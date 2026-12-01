@@ -1,0 +1,47 @@
+# KROSS Highlight API — one central Worker for every branch.
+# Secrets are NOT in this file. Set them with `wrangler secret put <NAME>`
+# (see README.md). For local dev, copy .dev.vars.example to .dev.vars.
+
+name = "kross-highlight-api"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Until switch-over the Worker is reachable only at
+# https://kross-highlight-api.<subdomain>.workers.dev (branch PCs keep using
+# that URL for ingest even afterwards).
+#
+# SWITCH-OVER: uncomment the line below and `npm run deploy`. A Worker Route
+# runs in front of the existing proxied DNS record, so the kross-api tunnel's
+# CNAME stays untouched. ROLLBACK: comment it out again and `npm run deploy`
+# — traffic falls straight back to the tunnel. (A custom_domain would require
+# deleting the tunnel's DNS record, so it is deliberately not used.)
+# routes = [{ pattern = "api.krosshighlight.com/*", zone_name = "krosshighlight.com" }]
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "kross-clips"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kross-clips"
+# Fill in after `npx wrangler d1 create kross-clips` (the id is not a secret).
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[vars]
+R2_BUCKET = "kross-clips"
+# Not a secret: it is part of every presigned URL.
+R2_ACCOUNT_ID = "fc00b57b0777f211cfc47c09578218fe"
+SIGNED_URL_SECONDS = "172800"
+CORS_ALLOW_ORIGIN = "*"
+RETENTION_DAYS = "7"
+# Safety first: the cron only LOGS what it would delete until this is "false".
+CLEANUP_DRY_RUN = "true"
+
+[triggers]
+# 20:00 UTC = 03:00 Bangkok, when no one is playing
+crons = ["0 20 * * *"]
+
+[observability]
+enabled = true

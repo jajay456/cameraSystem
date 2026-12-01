@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+.dev.vars
+# backfill output: real clip metadata, regenerate any time
+backfill-out/

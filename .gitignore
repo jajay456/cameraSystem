@@ -18,6 +18,7 @@ emulator-data.tmp/
 
 # private keys — never commit (auto.key was committed by mistake; rotated)
 auto.key
+auto.crt
 *.key
 
 # Cloudflare Worker (worker/)
@@ -25,3 +26,6 @@ auto.key
 worker/node_modules/
 worker/.wrangler/
 .wrangler/
+
+# clips waiting to be registered with the central API (branch PCs)
+ingest_queue/

@@ -1,0 +1,20 @@
+{
+  "name": "kross-highlight-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "migrate:local": "wrangler d1 migrations apply kross-clips --local",
+    "migrate:remote": "wrangler d1 migrations apply kross-clips --remote"
+  },
+  "dependencies": {
+    "aws4fetch": "^1.0.20"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.0.0"
+  }
+}

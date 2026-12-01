@@ -41,6 +41,7 @@ import boto3
 import cloudinary
 import cloudinary.uploader
 import firebase_admin
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
@@ -478,10 +479,135 @@ def _upload_to_cloudinary(clip_path: Path, stem: str) -> tuple:
     return result["secure_url"], result["public_id"]
 
 
+# ----------------------------------------------------------------- central API ingest
+# Every uploaded clip is registered with the central Cloudflare Worker
+# (POST /v1/ingest/clips) using this branch's own token. The request is first
+# written to ingest_queue/<id>.json, then sent; if the internet or the Worker
+# is down, the file stays and is retried every INGEST_RETRY_SECONDS, also
+# after a restart. The Worker treats a repeated id as an update, so a resend
+# is always safe. Plain files + os.replace work the same on Windows and macOS.
+KROSS_API_URL = os.environ.get("KROSS_API_URL", "").strip().rstrip("/")
+KROSS_INGEST_TOKEN = os.environ.get("KROSS_INGEST_TOKEN", "").strip()
+INGEST_ENABLED = bool(KROSS_API_URL and KROSS_INGEST_TOKEN)
+INGEST_QUEUE_DIR = Path(os.environ.get("INGEST_QUEUE_DIR") or ROOT / "ingest_queue")
+INGEST_FAILED_DIR = INGEST_QUEUE_DIR / "failed"
+INGEST_RETRY_SECONDS = 30
+_ingest_wake = threading.Event()
+_ingest_lock = threading.Lock()
+if not INGEST_ENABLED:
+    log.warning("KROSS_API_URL / KROSS_INGEST_TOKEN not set — clips will NOT be registered with the central API")
+
+_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def new_clip_id() -> str:
+    """20-char id in the same style as a Firestore auto id."""
+    return "".join(secrets.choice(_ID_ALPHABET) for _ in range(20))
+
+
+def enqueue_ingest(payload: dict) -> None:
+    if not INGEST_ENABLED:
+        return
+    INGEST_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    final = INGEST_QUEUE_DIR / f"{payload['id']}.json"
+    tmp = final.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, final)  # atomic: the sender never sees a half-written file
+    _ingest_wake.set()
+
+
+def _send_ingest(payload: dict) -> str:
+    """Returns "ok", "retry" (try again later) or "failed" (the Worker
+    rejected the data itself; resending the same body won't help)."""
+    try:
+        r = httpx.post(
+            f"{KROSS_API_URL}/v1/ingest/clips", json=payload, timeout=15,
+            headers={"Authorization": f"Bearer {KROSS_INGEST_TOKEN}", "User-Agent": "kross-branch"},
+        )
+    except httpx.HTTPError as e:
+        log.warning("ingest %s: central API unreachable (%s) — will retry", payload.get("id"), e)
+        return "retry"
+    if r.status_code == 200:
+        return "ok"
+    if r.status_code == 401:
+        # wrong/missing token is a config problem on this PC: keep the clip
+        # queued so it is sent once KROSS_INGEST_TOKEN is fixed
+        log.error("ingest %s: central API rejected KROSS_INGEST_TOKEN (401) — fix .env; clip stays queued",
+                  payload.get("id"))
+        return "retry"
+    if r.status_code in (408, 429) or r.status_code >= 500:
+        log.warning("ingest %s: central API returned %d — will retry", payload.get("id"), r.status_code)
+        return "retry"
+    log.error("ingest %s: rejected %d %s — moved to %s", payload.get("id"), r.status_code,
+              r.text[:300], INGEST_FAILED_DIR)
+    return "failed"
+
+
+def _move_to_failed(path: Path) -> None:
+    INGEST_FAILED_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(path, INGEST_FAILED_DIR / path.name)
+    except OSError:
+        log.exception("ingest: could not move %s to failed/", path.name)
+
+
+def flush_ingest_queue() -> None:
+    """Send every queued clip, oldest first. Stops at the first network
+    failure (no point hammering a dead connection); the rest wait."""
+    if not INGEST_ENABLED or not INGEST_QUEUE_DIR.is_dir():
+        return
+    with _ingest_lock:
+        files = sorted(INGEST_QUEUE_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        for path in files:
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                log.exception("ingest: unreadable queue file %s", path.name)
+                _move_to_failed(path)
+                continue
+            result = _send_ingest(payload)
+            if result == "ok":
+                log.info("ingest %s: registered with central API", payload.get("id"))
+                try:
+                    path.unlink()
+                except OSError:
+                    # e.g. antivirus holding the file on Windows; a resend is harmless
+                    log.warning("ingest: could not delete %s, it will be re-sent", path.name)
+            elif result == "failed":
+                _move_to_failed(path)
+            else:
+                left = len(files) - files.index(path)
+                log.warning("ingest: %d clip(s) waiting in %s", left, INGEST_QUEUE_DIR)
+                break
+
+
+def ingest_pending() -> int:
+    return len(list(INGEST_QUEUE_DIR.glob("*.json"))) if INGEST_QUEUE_DIR.is_dir() else 0
+
+
+def _ingest_loop(stop_event: threading.Event) -> None:
+    _ingest_wake.set()  # send anything left over from before a restart right away
+    while not stop_event.is_set():
+        _ingest_wake.wait(INGEST_RETRY_SECONDS)
+        _ingest_wake.clear()
+        if stop_event.is_set():
+            break
+        try:
+            flush_ingest_queue()
+        except Exception:
+            log.exception("ingest: flush failed")
+
+
+def _https_or_none(url: str | None) -> str | None:
+    return url if url and url.startswith("https://") else None
+
+
 def process_clip(cam_id: str, court_id: str, claim: str) -> None:
     """Runs in a background thread after a trigger: cut the clip, upload it,
-    write the Firestore doc. Any failure here is logged, not raised — the
-    button's HTTP response already went back with the claim code."""
+    write the Firestore doc and queue the central-API registration (same id
+    in both — dual-write during the switch to the Worker). Any failure here
+    is logged, not raised — the button's HTTP response already went back
+    with the claim code."""
     try:
         cut = cut_clip(cam_id, claim)
         if not cut:
@@ -509,10 +635,16 @@ def process_clip(cam_id: str, court_id: str, claim: str) -> None:
             video_url, public_id = _upload_to_cloudinary(clip_path, stem)
         else:
             log.warning("claim %s: no upload target configured, skipping upload", claim)
-        if video_url:
-            # uploaded — the mini-PC doesn't need to keep a local copy anymore
-            clip_path.unlink(missing_ok=True)
+        if not video_url:
+            log.warning("claim %s: clip was not uploaded; nothing to register", claim)
+            return
+        # uploaded — the mini-PC doesn't need to keep a local copy anymore
+        clip_path.unlink(missing_ok=True)
+        duration = int(CFG["system"]["clip_seconds"])
 
+        # 1) Firestore (old API, kept during the switch-over for rollback).
+        #    Its doc id becomes the clip id everywhere, so both APIs agree.
+        clip_id = None
         if _firestore_db is not None:
             now = datetime.now()
             doc = {
@@ -520,12 +652,12 @@ def process_clip(cam_id: str, court_id: str, claim: str) -> None:
                 "court": court_id,
                 "cameraId": cam_id,
                 "claimCode": claim,
-                "durationSeconds": CFG["system"]["clip_seconds"],
+                "durationSeconds": duration,
                 "date": now.strftime("%Y-%m-%d"),
                 "time": now.strftime("%H:%M"),
                 "createdAt": firestore.SERVER_TIMESTAMP,
                 # when the footage actually ends (createdAt is later: after
-                # cut + upload). Not used by /v1 yet; the D1 migration uses it.
+                # cut + upload). The central API uses this as end_at.
                 "recordedEndAt": recorded_end,
                 "videoUrl": video_url,
             }
@@ -536,11 +668,31 @@ def process_clip(cam_id: str, court_id: str, claim: str) -> None:
             if thumb_url:
                 doc["thumbnailUrl"] = thumb_url
                 doc["r2ThumbKey"] = r2_thumb_key
-            _firestore_db.collection(FIRESTORE_COLLECTION).add(doc)
-        else:
-            log.warning("claim %s: Firestore not configured, skipping metadata write", claim)
+            try:
+                ref = _firestore_db.collection(FIRESTORE_COLLECTION).document()
+                ref.set(doc)
+                clip_id = ref.id
+            except Exception:
+                # don't lose the clip in the central API because Firestore failed
+                log.exception("claim %s: Firestore write failed; still registering with central API", claim)
+        clip_id = clip_id or new_clip_id()
 
-        log.info("claim %s: clip processed (videoUrl=%s)", claim, video_url)
+        # 2) central API (queued; retried until the Worker accepts it)
+        enqueue_ingest({
+            "id": clip_id,
+            "club": club_id,
+            "court": court_id,
+            "claim_code": claim,
+            "camera_id": cam_id,
+            "end_at": recorded_end.isoformat(timespec="milliseconds"),
+            "duration_seconds": duration,
+            "r2_key": r2_key,
+            "r2_thumb_key": r2_thumb_key,
+            "video_url": _https_or_none(video_url),
+            "thumbnail_url": _https_or_none(thumb_url),
+        })
+
+        log.info("claim %s: clip processed (id=%s, videoUrl=%s)", claim, clip_id, video_url)
     except Exception:
         log.exception("claim %s: failed to process clip", claim)
 
@@ -548,7 +700,13 @@ def process_clip(cam_id: str, court_id: str, claim: str) -> None:
 # ----------------------------------------------------------------- retention cleanup
 # Highlight clips older than CLIP_RETENTION_DAYS get their R2 object (or
 # Cloudinary asset) and Firestore doc deleted, so old footage doesn't sit around forever.
+#
+# OFF by default: the central Worker's daily cron now deletes expired clips
+# (R2 + D1) for every branch. This loop deleted ALL branches' clips from
+# every PC and stops when the PCs are off. Set BRANCH_CLEANUP_ENABLED=1 only
+# to roll back to the old setup.
 CLIP_RETENTION_DAYS = int(os.environ.get("CLIP_RETENTION_DAYS", "7"))
+BRANCH_CLEANUP_ENABLED = os.environ.get("BRANCH_CLEANUP_ENABLED", "0").strip() == "1"
 
 
 def _cleanup_old_clips_once() -> None:
@@ -602,9 +760,16 @@ async def lifespan(app: FastAPI):
             start_mac_camera(c["id"], c["mac_device_index"])
         if c.get("enabled"):
             start_buffer_recorder(c["id"])
-    threading.Thread(target=_cleanup_loop, args=(_cleanup_stop_event,), daemon=True).start()
+    if BRANCH_CLEANUP_ENABLED:
+        log.info("cleanup: BRANCH_CLEANUP_ENABLED=1 — this PC deletes expired clips (old setup)")
+        threading.Thread(target=_cleanup_loop, args=(_cleanup_stop_event,), daemon=True).start()
+    else:
+        log.info("cleanup: disabled on this PC; the central Worker cron deletes expired clips")
+    if INGEST_ENABLED:
+        threading.Thread(target=_ingest_loop, args=(_cleanup_stop_event,), daemon=True).start()
     yield
     _cleanup_stop_event.set()
+    _ingest_wake.set()
     for cam_id in list(_mac_stop_events):
         stop_mac_camera(cam_id)
     for cam_id in list(_buffer_stop_events):
@@ -963,6 +1128,8 @@ def api_status():
         "cameras": len([c for c in CFG.get("cameras", []) if c.get("enabled")]),
         "branchId": branch.get("id"),
         "branchName": branch.get("name"),
+        "ingestEnabled": INGEST_ENABLED,
+        "ingestPending": ingest_pending(),  # clips not yet registered with the central API
     }
 
 
