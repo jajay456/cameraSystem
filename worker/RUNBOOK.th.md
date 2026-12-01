@@ -12,6 +12,9 @@
 | `$OLD` | `https://api.krosshighlight.com` |
 | `$KEY` | API key ที่แอปใช้อยู่ตอนนี้ |
 
+> **zsh บน Mac:** ถ้าพิมพ์คำสั่งเอง zsh จะไม่ถือ `#` ท้ายบรรทัดเป็น comment แต่ส่งเป็น argument แทน
+> ให้รัน `setopt interactivecomments` ครั้งเดียวก่อนเริ่ม (บรรทัดคำสั่งในเอกสารนี้ไม่มี comment ต่อท้ายแล้ว)
+
 ---
 
 ## 0. เตรียมตัว (Mac)
@@ -19,9 +22,9 @@
 ```bash
 cd ~/Documents/GitHub/cameraSystem
 git checkout -b feat/central-worker
-git add .gitignore .env.example app/main.py worker      # auto.key / auto.crt ถูก stage ลบไว้แล้ว
+git add .gitignore .env.example app/main.py worker
 git commit -m "Central Cloudflare Worker API + branch dual-write ingest"
-git push -u origin feat/central-worker                  # merge เข้า main หลังผ่านขั้นที่ 7
+git push -u origin feat/central-worker
 
 cd worker
 npm install
@@ -56,34 +59,37 @@ npx wrangler d1 execute kross-clips --remote \
 - ตั้งสิทธิ์ **Object Read only** เฉพาะ bucket `kross-clips` (Worker ใช้แค่เซ็นลิงก์ดาวน์โหลด)
 - token นี้แยกจากของเครื่องสาขา เพิกถอนแยกกันได้
 
-**3.2 สร้าง token ของแต่ละสาขา**
+**3.2 สร้าง token ของแต่ละสาขา** รันคำสั่งนี้หนึ่งครั้งต่อหนึ่งสาขา
 ```bash
-openssl rand -hex 32     # รันหนึ่งครั้งต่อหนึ่งสาขา
+openssl rand -hex 32
 ```
 
-**3.3 ใส่ secret** (แต่ละคำสั่งจะให้วางค่า ไม่มีอะไรเก็บลงไฟล์)
+**3.3 ใส่ secret** แต่ละคำสั่งจะให้วางค่า ไม่มีอะไรถูกเก็บลงไฟล์
 ```bash
 npx wrangler secret put R2_ACCESS_KEY_ID
 npx wrangler secret put R2_SECRET_ACCESS_KEY
 npx wrangler secret put API_KEYS
-#   {"legacy":"<คีย์ปัจจุบันจาก .env อ่อนนุช>","kross-app":"<คีย์ใหม่: openssl rand -hex 32>"}
-#   - "legacy" ทำให้แอปที่ใช้คีย์เดิมยังเรียกได้ทันทีหลังสลับ
-#   - "kross-app" คือคีย์ใหม่ที่จะให้แอปเปลี่ยนไปใช้ จากนั้นค่อยถอด "legacy" ออก
-#   - ถ้า .env อ่อนนุชมี PARTNER_API_KEYS ด้วย ให้ใส่แยกชื่อละตัว เช่น "partner-1":"..." ไม่อย่างนั้น partner จะได้ 401
 npx wrangler secret put INGEST_TOKENS
-#   {"onnut":"<token อ่อนนุช>"}            ← เพิ่ม "asoke": ... ตอนเปิดสาขาใหม่
 npx wrangler secret list
 ```
+ค่าที่วางให้แต่ละตัว (JSON บรรทัดเดียว):
+- `API_KEYS` = `{"legacy":"<คีย์ปัจจุบันจาก .env อ่อนนุช>","kross-app":"<คีย์ใหม่จาก openssl rand -hex 32>"}`
+  - `legacy` ทำให้แอปที่ใช้คีย์เดิมยังเรียกได้ทันทีหลังสลับ
+  - `kross-app` คือคีย์ใหม่ที่จะให้แอปเปลี่ยนไปใช้ จากนั้นค่อยถอด `legacy` ออก
+  - ถ้า `.env` อ่อนนุชมี `PARTNER_API_KEYS` ด้วย ให้ใส่แยกชื่อละตัว เช่น `"partner-1":"..."` ไม่อย่างนั้น partner จะได้ 401
+- `INGEST_TOKENS` = `{"onnut":"<token อ่อนนุช>"}` และเพิ่ม `"asoke":"..."` ตอนเปิดสาขาใหม่
 - ถ้า wrangler ถามว่า *"There doesn't seem to be a Worker called kross-highlight-api… create?"* ให้ตอบ **Y**
 - ✅ `secret list` ต้องแสดงครบ 4 ชื่อ
 
 ## 4. Deploy ไปที่ workers.dev
 
 ```bash
-npm run deploy           # จดค่า https://kross-highlight-api.<subdomain>.workers.dev → $NEW
+npm run deploy
 curl -s -i -H "Authorization: Bearer $KEY" "$NEW/api/status" | grep -iE '^HTTP|x-served-by|ok'
-curl -s "$NEW/v1/clips"                                   # ต้องได้ 401 {"error":"A valid API key is required"}
+curl -s "$NEW/v1/clips"
 ```
+- จดค่า URL `https://kross-highlight-api.<subdomain>.workers.dev` ที่ `npm run deploy` แสดง ไว้เป็น `$NEW`
+- คำสั่ง curl ตัวที่สองต้องได้ `401 {"error":"A valid API key is required"}`
 - ✅ ต้องได้ `200` + `x-served-by: kross-worker`
 - **`api.krosshighlight.com` ยังวิ่งไป tunnel เหมือนเดิม**
 - cron อยู่ในโหมด dry-run จึงไม่ลบอะไร
@@ -145,7 +151,9 @@ Invoke-RestMethod http://localhost:8000/api/status
 ```bash
 cd ~/Documents/GitHub/cameraSystem
 OLD=https://api.krosshighlight.com NEW=$NEW KEY=$KEY bash worker/scripts/compare.sh
-# ระบุช่วงเวลาที่มีคลิปแน่ๆ ได้:
+```
+หรือระบุช่วงเวลาที่มีคลิปแน่ๆ:
+```bash
 OLD=... NEW=... KEY=... bash worker/scripts/compare.sh \
   '/v1/clips?club=onnut&court=1&from=2026-11-30T10:00:00%2B07:00&to=2026-11-30T22:00:00%2B07:00'
 ```
