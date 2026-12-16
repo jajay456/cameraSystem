@@ -18,6 +18,11 @@ system:
   video_bitrate: "8M"       # enough for 1080p50; ~20-40 MB per 40s clip
   stale_after_seconds: 15
   http_port: 8000
+  # Buttons WITHOUT a token (the on-screen Capture button) are accepted only
+  # from this PC (localhost) and from the IPs listed here. The ESP32 court
+  # button sends its button_token and is not affected by this list.
+  # Example: ["192.168.1.50"]  (a staff tablet)
+  trigger_allow_ips: []
 
 # Four cameras. For now they point at the MediaMTX test stream so you can see
 # the app work before real hardware arrives. Add more streams in MediaMTX

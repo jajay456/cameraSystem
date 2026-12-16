@@ -43,7 +43,7 @@ import cloudinary.uploader
 import firebase_admin
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from firebase_admin import credentials, firestore
@@ -1134,24 +1134,42 @@ def api_status():
 
 
 @app.post("/api/trigger")
-def api_trigger(req: TriggerReq):
+def api_trigger(req: TriggerReq, request: Request):
     """
     One endpoint for ALL buttons — on-screen, phone, and the real ESP32 in the
     court. Responds immediately with a claim code (fast button feedback);
     cutting the clip, uploading it, and writing Firestore all happen in a
     background thread so the button doesn't wait on any of that.
     """
+    # record WHO pressed: ESP32 sends a token, the on-screen/phone pages don't.
+    # Logged for every attempt (including rejected ones) so a "ghost" trigger
+    # can be traced to a device IP and a bouncing button shows up as a burst.
+    src_ip = request.client.host if request.client else "?"
+    src_kind = "esp32/token" if req.token is not None else "web/no-token"
+    src_ua = (request.headers.get("user-agent") or "-")[:80]
+    log.info("trigger request court=%s from=%s kind=%s ua=%s", req.court, src_ip, src_kind, src_ua)
+
     courts = CFG.get("courts", {})
     court = courts.get(req.court)
     if not court:
         raise HTTPException(404, f"unknown court: {req.court}")
 
-    # on-screen/phone buttons send no token and are trusted implicitly (same
-    # LAN, staff-facing UI); a real ESP32 court button sends one, and if it's
+    # on-screen/phone buttons send no token (see the IP check below); a real ESP32 court button sends one, and if it's
     # wrong it's rejected rather than silently treated as anonymous — catches
     # a misconfigured or spoofed device without breaking the tokenless flow
     if req.token is not None and req.token != court.get("button_token"):
         raise HTTPException(403, "invalid button token")
+
+    # tokenless (on-screen) presses are only trusted from the server PC itself
+    # or from IPs listed in system.trigger_allow_ips — otherwise anyone on the
+    # same WiFi (e.g. a guest phone opening http://<pc>:8000) could fire clips
+    if req.token is None:
+        allowed = {"127.0.0.1", "::1", "localhost"}
+        allowed.update(str(ip).strip() for ip in (CFG["system"].get("trigger_allow_ips") or []))
+        if src_ip not in allowed:
+            log.warning("trigger REJECTED court=%s from=%s: no token and IP not in trigger_allow_ips",
+                        req.court, src_ip)
+            raise HTTPException(403, "this device is not allowed to capture (no button token)")
 
     # refuse up front if the camera hasn't buffered a full clip yet (just
     # started / restarted) — otherwise the button says "captured" but the
@@ -1173,7 +1191,7 @@ def api_trigger(req: TriggerReq):
 
     _last_trigger[req.court] = now
     claim = f"{int(now) % 10000:04d}"
-    log.info("TRIGGER court=%s  cam=%s  claim=%s", req.court, cam_id, claim)
+    log.info("TRIGGER court=%s  cam=%s  claim=%s  from=%s kind=%s", req.court, cam_id, claim, src_ip, src_kind)
 
     if cam_id:
         threading.Thread(
